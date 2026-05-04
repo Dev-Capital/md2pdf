@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# md2pdf - Convert Markdown files to clean PDFs using Pandoc + XeLaTeX
+#
+# Usage:
+#   md2pdf input.md
+#   md2pdf input.md -o output.pdf
+#   md2pdf --batch notes/
+#   md2pdf --batch notes/ --output-dir pdfs/
+#   md2pdf --recursive --batch notes/ --output-dir pdfs/
+
+show_help() {
+  cat << 'EOF'
+Usage:
+  md2pdf INPUT.md [options]
+  md2pdf --batch DIR [options]
+
+Options:
+  -o, --output FILE        Output PDF file for single-file mode
+  --output-dir DIR         Output directory for batch mode
+  --batch DIR              Convert all .md files in a directory
+  --recursive              Include subdirectories in batch mode
+  --title TITLE            Override document title
+  --toc                    Add table of contents
+  --number-sections        Number headings
+  --margin VALUE           Page margin (default: 20mm)
+  --font FONT              Main font (default: DejaVu Serif)
+  --monofont FONT          Monospace font (default: DejaVu Sans Mono)
+  --fontsize SIZE          Font size (default: 11pt)
+  --save-tex               Save intermediate .tex alongside PDF
+  -h, --help               Show this help
+
+Dependencies (Arch):
+  sudo pacman -S pandoc texlive-xetex texlive-latexextra ttf-dejavu
+
+Examples:
+  md2pdf summary.md
+  md2pdf summary.md -o final.pdf --toc
+  md2pdf --batch notes/ --output-dir pdfs/
+  md2pdf --recursive --batch notes/ --output-dir pdfs/ --toc
+EOF
+}
+
+# --- Argument parsing helpers ---
+need_arg() {
+  if [[ -z "${2:-}" ]]; then
+    echo "Error: Option $1 requires an argument." >&2
+    exit 1
+  fi
+}
+
+# --- Defaults ---
+INPUT=""
+OUTPUT=""
+BATCH_DIR=""
+OUTPUT_DIR=""
+RECURSIVE=0
+TITLE=""
+TOC=0
+NUMBER_SECTIONS=0
+MARGIN="20mm"
+FONT="DejaVu Serif"
+MONOFONT="DejaVu Sans Mono"
+FONTSIZE="11pt"
+SAVE_TEX=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o|--output)
+      need_arg "$1" "${2:-}"
+      OUTPUT="$2"
+      shift 2
+      ;;
+    --output-dir)
+      need_arg "$1" "${2:-}"
+      OUTPUT_DIR="$2"
+      shift 2
+      ;;
+    --batch)
+      need_arg "$1" "${2:-}"
+      BATCH_DIR="$2"
+      shift 2
+      ;;
+    --recursive)
+      RECURSIVE=1
+      shift
+      ;;
+    --title)
+      need_arg "$1" "${2:-}"
+      TITLE="$2"
+      shift 2
+      ;;
+    --toc)
+      TOC=1
+      shift
+      ;;
+    --number-sections)
+      NUMBER_SECTIONS=1
+      shift
+      ;;
+    --margin)
+      need_arg "$1" "${2:-}"
+      MARGIN="$2"
+      shift 2
+      ;;
+    --font)
+      need_arg "$1" "${2:-}"
+      FONT="$2"
+      shift 2
+      ;;
+    --monofont)
+      need_arg "$1" "${2:-}"
+      MONOFONT="$2"
+      shift 2
+      ;;
+    --fontsize)
+      need_arg "$1" "${2:-}"
+      FONTSIZE="$2"
+      shift 2
+      ;;
+    --save-tex)
+      SAVE_TEX=1
+      shift
+      ;;
+    -h|--help)
+      show_help
+      exit 0
+      ;;
+    -*)
+      echo "Error: Unknown option: $1" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "$INPUT" ]]; then
+        INPUT="$1"
+      else
+        echo "Error: Unexpected argument: $1" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+check_deps() {
+  local missing=0
+
+  if ! command -v pandoc &>/dev/null; then
+    echo "Error: pandoc not found — sudo pacman -S pandoc" >&2
+    missing=1
+  fi
+
+  if ! command -v xelatex &>/dev/null; then
+    echo "Error: xelatex not found — sudo pacman -S texlive-xetex" >&2
+    missing=1
+  fi
+
+  # Check if the chosen font is available via fc-list
+  if command -v fc-list &>/dev/null; then
+    if ! fc-list : family | grep -qi "${FONT%%[[:space:]]*}"; then
+      echo "Warning: Font '$FONT' may not be installed." >&2
+      echo "  Try: sudo pacman -S ttf-dejavu" >&2
+    fi
+  fi
+
+  [[ $missing -eq 0 ]] || exit 1
+}
+
+convert_file() {
+  local input_file="$1"
+  local output_file="$2"
+
+  if [[ ! -f "$input_file" ]]; then
+    echo "Warning: Skipping — file not found: $input_file" >&2
+    return 1
+  fi
+
+  mkdir -p "$(dirname "$output_file")"
+
+  local args=(
+    "$input_file"
+    -o "$output_file"
+    --from markdown+yaml_metadata_block+tex_math_dollars+pipe_tables+fenced_code_blocks+footnotes
+    --pdf-engine=xelatex
+    -V "geometry:margin=$MARGIN"
+    -V "mainfont=$FONT"
+    -V "monofont=$MONOFONT"
+    -V "fontsize=$FONTSIZE"
+    -V colorlinks=true
+    -V linkcolor=blue
+    -V urlcolor=blue
+  )
+
+  [[ "$TOC" -eq 1 ]]             && args+=(--toc)
+  [[ "$NUMBER_SECTIONS" -eq 1 ]] && args+=(--number-sections)
+  [[ -n "$TITLE" ]]              && args+=(-M "title=$TITLE")
+
+  echo "[+] Converting: $input_file -> $output_file"
+
+  if ! pandoc "${args[@]}"; then
+    echo "Error: pandoc failed on $input_file" >&2
+    return 1
+  fi
+
+  # --save-tex: produce the .tex separately
+  # (pandoc has no --keep-tex flag — output to .tex explicitly)
+  if [[ "$SAVE_TEX" -eq 1 ]]; then
+    local tex_file="${output_file%.pdf}.tex"
+    pandoc "$input_file" -o "$tex_file" -s \
+      --from markdown+yaml_metadata_block+tex_math_dollars+pipe_tables+fenced_code_blocks+footnotes \
+      -V "geometry:margin=$MARGIN" \
+      -V "mainfont=$FONT" \
+      -V "monofont=$MONOFONT" \
+      -V "fontsize=$FONTSIZE" \
+      2>/dev/null || true
+    echo "    [tex] $tex_file"
+  fi
+}
+
+# --- Main ---
+check_deps
+
+if [[ -n "$BATCH_DIR" ]]; then
+  # Strip trailing slash for consistent path handling
+  BATCH_DIR="${BATCH_DIR%/}"
+
+  if [[ ! -d "$BATCH_DIR" ]]; then
+    echo "Error: Batch directory not found: $BATCH_DIR" >&2
+    exit 1
+  fi
+
+  [[ -z "$OUTPUT_DIR" ]] && OUTPUT_DIR="$BATCH_DIR"
+
+  count=0
+  errors=0
+
+  if [[ "$RECURSIVE" -eq 1 ]]; then
+    while IFS= read -r -d '' md_file; do
+      rel_path="${md_file#"$BATCH_DIR"/}"
+      pdf_path="$OUTPUT_DIR/${rel_path%.md}.pdf"
+      if convert_file "$md_file" "$pdf_path"; then
+        ((count++)) || true
+      else
+        ((errors++)) || true
+      fi
+    done < <(find "$BATCH_DIR" -type f -name "*.md" -print0 | sort -z)
+  else
+    while IFS= read -r -d '' md_file; do
+      base_name="$(basename "$md_file" .md)"
+      pdf_path="$OUTPUT_DIR/$base_name.pdf"
+      if convert_file "$md_file" "$pdf_path"; then
+        ((count++)) || true
+      else
+        ((errors++)) || true
+      fi
+    done < <(find "$BATCH_DIR" -maxdepth 1 -type f -name "*.md" -print0 | sort -z)
+  fi
+
+  echo "[✓] Batch complete: $count converted, $errors failed."
+  [[ $errors -eq 0 ]]
+  exit
+fi
+
+# Single file mode
+if [[ -z "$INPUT" ]]; then
+  echo "Error: No input file provided." >&2
+  show_help
+  exit 1
+fi
+
+[[ -z "$OUTPUT" ]] && OUTPUT="${INPUT%.md}.pdf"
+
+convert_file "$INPUT" "$OUTPUT"
+echo "[✓] Done: $OUTPUT"
+
